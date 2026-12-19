@@ -9,6 +9,139 @@ import { AutosaveUpdateCoordinator } from './AutosaveUpdateCoordinator';
 import styles from './PwaManager.module.css';
 
 type UpdateState = 'idle' | 'saving' | 'error';
+type TemperatureDiagnostics = ReturnType<
+  typeof useFlowResultStore.getState
+>['temperatureDiagnostics'];
+
+function getTemperatureWarningState(
+  hasCurrentFlowResult: boolean,
+  temperatureDiagnostics: TemperatureDiagnostics,
+  resultGraphVersion: number,
+  resultDataDbVersion: number,
+): { key: string | null; message: string | null } {
+  if (!hasCurrentFlowResult || !temperatureDiagnostics || temperatureDiagnostics.converged) {
+    return { key: null, message: null };
+  }
+  const { propagation, coupling } = temperatureDiagnostics;
+  const key = `${resultGraphVersion}:${resultDataDbVersion}:${propagation.totalIterationsRun}:${propagation.loops
+    .map((loop) => `${loop.componentId}:${loop.reason}:${loop.residual}`)
+    .join('|')}`;
+  const message =
+    propagation.limitReached ||
+    coupling.limitReached ||
+    propagation.temperatureInputLimitViolations.length > 0
+      ? 'Temperature propagation hit a limit. Results may be inaccurate.'
+      : 'Temperature propagation did not converge. Results may be inaccurate.';
+  return { key, message };
+}
+
+async function applyServiceWorkerUpdate(
+  worker: ServiceWorker | null | undefined,
+  applyingUpdate: { current: boolean },
+  coordinator: { current: AutosaveUpdateCoordinator | null },
+  setUpdateState: (state: UpdateState) => void,
+  setUpdateError: (message: string) => void,
+): Promise<void> {
+  if (!worker || applyingUpdate.current) return;
+  applyingUpdate.current = true;
+  setUpdateState('saving');
+  setUpdateError('');
+  const activeCoordinator = coordinator.current;
+  if (!activeCoordinator) {
+    applyingUpdate.current = false;
+    setUpdateState('error');
+    setUpdateError('Could not coordinate saves across open tabs. Reload the page and retry.');
+    return;
+  }
+  try {
+    await activeCoordinator.prepareAllTabs();
+    worker.postMessage({ type: 'SKIP_WAITING' });
+  } catch (error) {
+    setUpdateError(
+      error instanceof Error ? error.message : 'Could not save the current graph before updating.',
+    );
+    setUpdateState('error');
+  }
+  applyingUpdate.current = false;
+}
+
+function registerServiceWorker(
+  onRegistration: (registration: ServiceWorkerRegistration) => void,
+  onWaitingWorker: (worker: ServiceWorker) => void,
+): () => void {
+  let disposed = false;
+  let hadController = Boolean(navigator.serviceWorker.controller);
+  let hasReloaded = false;
+  let currentRegistration: ServiceWorkerRegistration | null = null;
+  let updateInterval: number | undefined;
+  let updateFoundHandler: (() => void) | null = null;
+  let installingStateChange: { target: ServiceWorker; handler: () => void } | null = null;
+
+  const checkForUpdate = () => {
+    if (navigator.onLine && currentRegistration) {
+      void currentRegistration.update().catch(() => undefined);
+    }
+  };
+  window.addEventListener('online', checkForUpdate);
+
+  const checkWaitingWorker = () => {
+    if (currentRegistration?.waiting && hadController) {
+      onWaitingWorker(currentRegistration.waiting);
+    }
+  };
+
+  void navigator.serviceWorker
+    .register('/sw.js')
+    .then((registered) => {
+      if (disposed) return;
+      currentRegistration = registered;
+      onRegistration(registered);
+      checkWaitingWorker();
+
+      updateFoundHandler = () => {
+        const installing = registered.installing;
+        if (!installing) return;
+        const handler = () => {
+          if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+            checkWaitingWorker();
+          }
+        };
+        installing.addEventListener('statechange', handler);
+        installingStateChange = { target: installing, handler };
+      };
+      registered.addEventListener('updatefound', updateFoundHandler);
+
+      updateInterval = window.setInterval(checkForUpdate, 60 * 60 * 1000);
+    })
+    .catch((error: unknown) => {
+      console.error('Failed to register the offline app service worker:', error);
+    });
+
+  const handleControllerChange = () => {
+    if (hadController && !hasReloaded) {
+      hasReloaded = true;
+      window.location.reload();
+    }
+    hadController = true;
+  };
+  navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
+
+  return () => {
+    disposed = true;
+    window.removeEventListener('online', checkForUpdate);
+    if (updateInterval !== undefined) window.clearInterval(updateInterval);
+    navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
+    if (currentRegistration && updateFoundHandler) {
+      currentRegistration.removeEventListener('updatefound', updateFoundHandler);
+    }
+    if (installingStateChange) {
+      installingStateChange.target.removeEventListener(
+        'statechange',
+        installingStateChange.handler,
+      );
+    }
+  };
+}
 
 export function PwaManager() {
   const [updateState, setUpdateState] = useState<UpdateState>('idle');
@@ -30,42 +163,22 @@ export function PwaManager() {
     graphVersion,
     dataDbVersion,
   );
-  const hasTemperatureWarning =
-    hasCurrentFlowResult && temperatureDiagnostics !== null && !temperatureDiagnostics.converged;
-  const temperatureWarningKey =
-    hasTemperatureWarning && temperatureDiagnostics
-      ? `${resultGraphVersion}:${resultDataDbVersion}:${temperatureDiagnostics.propagation.totalIterationsRun}:${temperatureDiagnostics.propagation.loops.map((loop) => `${loop.componentId}:${loop.reason}:${loop.residual}`).join('|')}`
-      : null;
-  const temperatureWarningMessage =
-    hasTemperatureWarning && temperatureDiagnostics
-      ? temperatureDiagnostics.propagation.limitReached ||
-        temperatureDiagnostics.coupling.limitReached ||
-        temperatureDiagnostics.propagation.temperatureInputLimitViolations.length > 0
-        ? 'Temperature propagation hit a limit. Results may be inaccurate.'
-        : 'Temperature propagation did not converge. Results may be inaccurate.'
-      : null;
+  const { key: temperatureWarningKey, message: temperatureWarningMessage } =
+    getTemperatureWarningState(
+      hasCurrentFlowResult,
+      temperatureDiagnostics,
+      resultGraphVersion,
+      resultDataDbVersion,
+    );
 
   const applyUpdate = useCallback(async (worker?: ServiceWorker | null) => {
-    if (!worker || applyingUpdate.current) return;
-    applyingUpdate.current = true;
-    setUpdateState('saving');
-    setUpdateError('');
-    try {
-      if (!coordinator.current) {
-        throw new Error('Could not coordinate saves across open tabs. Reload the page and retry.');
-      }
-      await coordinator.current.prepareAllTabs();
-      worker.postMessage({ type: 'SKIP_WAITING' });
-    } catch (error) {
-      setUpdateError(
-        error instanceof Error
-          ? error.message
-          : 'Could not save the current graph before updating.',
-      );
-      setUpdateState('error');
-    } finally {
-      applyingUpdate.current = false;
-    }
+    await applyServiceWorkerUpdate(
+      worker,
+      applyingUpdate,
+      coordinator,
+      setUpdateState,
+      setUpdateError,
+    );
   }, []);
 
   useEffect(() => {
@@ -85,68 +198,20 @@ export function PwaManager() {
   useEffect(() => {
     if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return;
 
-    let disposed = false;
-    let hadController = Boolean(navigator.serviceWorker.controller);
-    let hasReloaded = false;
-    let currentRegistration: ServiceWorkerRegistration | null = null;
-    let updateInterval: number | undefined;
     try {
       coordinator.current = new AutosaveUpdateCoordinator(getAutosaveTabId());
     } catch (error) {
       console.warn('Could not initialize cross-tab update coordination:', error);
     }
-    const checkForUpdate = () => {
-      if (navigator.onLine && currentRegistration) {
-        void currentRegistration.update().catch(() => undefined);
-      }
-    };
-    window.addEventListener('online', checkForUpdate);
 
-    const checkWaitingWorker = () => {
-      if (currentRegistration?.waiting && hadController) {
-        void applyUpdate(currentRegistration.waiting);
-      }
-    };
-
-    navigator.serviceWorker
-      .register('/sw.js')
-      .then((registered) => {
-        if (disposed) return;
-        currentRegistration = registered;
-        setRegistration(registered);
-        checkWaitingWorker();
-
-        registered.addEventListener('updatefound', () => {
-          const installing = registered.installing;
-          installing?.addEventListener('statechange', () => {
-            if (installing.state === 'installed' && navigator.serviceWorker.controller) {
-              checkWaitingWorker();
-            }
-          });
-        });
-
-        updateInterval = window.setInterval(checkForUpdate, 60 * 60 * 1000);
-      })
-      .catch((error: unknown) => {
-        console.error('Failed to register the offline app service worker:', error);
-      });
-
-    const handleControllerChange = () => {
-      if (hadController && !hasReloaded) {
-        hasReloaded = true;
-        window.location.reload();
-      }
-      hadController = true;
-    };
-    navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
+    const teardown = registerServiceWorker(setRegistration, (worker) => {
+      void applyUpdate(worker);
+    });
 
     return () => {
-      disposed = true;
+      teardown();
       coordinator.current?.dispose();
       coordinator.current = null;
-      window.removeEventListener('online', checkForUpdate);
-      if (updateInterval !== undefined) window.clearInterval(updateInterval);
-      navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
     };
   }, [applyUpdate]);
 
