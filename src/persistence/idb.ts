@@ -415,16 +415,18 @@ export async function getDataOverrides(): Promise<{ id: string; data: Record<str
     });
     if (legacyRecords.length > 0) {
       const tx = db.transaction('data_overrides', 'readwrite');
+      const operations: Promise<unknown>[] = [];
       for (const record of legacyRecords) {
         const parsed = parseDataOverrideId(record.id);
         if (!parsed) continue;
         const migratedId = makeDataOverrideId(parsed.category, parsed.entityId, parsed.version);
         if (!canonicalIds.has(migratedId)) {
-          await tx.store.put({ ...record, id: migratedId });
+          operations.push(tx.store.put({ ...record, id: migratedId }));
           canonicalIds.add(migratedId);
         }
-        await tx.store.delete(record.id);
+        operations.push(tx.store.delete(record.id));
       }
+      await Promise.all(operations);
       await tx.done;
       return db.getAll('data_overrides');
     }

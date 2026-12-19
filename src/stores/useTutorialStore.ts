@@ -416,19 +416,21 @@ async function restoreScopedDataOverrides(
   const targetOverrides = new Map(dataOverrides.map((entry) => [entry.id, entry]));
   const restoreEntries: DataOverride[] = [];
 
+  const deleteIds: string[] = [];
   for (let i = 0; i < dataRestoreOverrideIds.length; i++) {
     const overrideId = dataRestoreOverrideIds[i];
     const targetOverride = targetOverrides.get(overrideId);
     if (targetOverride) {
       restoreEntries.push(clone(targetOverride));
     } else {
-      await deleteDataOverride(overrideId);
+      deleteIds.push(overrideId);
     }
   }
 
-  if (restoreEntries.length > 0) {
-    await batchSaveDataOverrides(restoreEntries);
-  }
+  await Promise.all([
+    ...deleteIds.map((overrideId) => deleteDataOverride(overrideId)),
+    restoreEntries.length > 0 ? batchSaveDataOverrides(restoreEntries) : Promise.resolve(true),
+  ]);
 }
 
 async function restoreDataSnapshot(
@@ -794,9 +796,7 @@ export const useTutorialStore = create<TutorialState>((set, get) => ({
     if (!state.activeTutorialId || !state.rootSnapshot) return;
     set({ isRestoring: true });
     closeTutorialSurfaces();
-    for (const saveId of state.createdSaveIds) {
-      await deleteSave(saveId);
-    }
+    await Promise.all(state.createdSaveIds.map((saveId) => deleteSave(saveId)));
     await restoreRootData(state.rootSnapshot);
     set({
       activeTutorialId: null,
@@ -835,9 +835,7 @@ export const useTutorialStore = create<TutorialState>((set, get) => ({
     const cleanupIndex = getStepIndex(definition, definition.saveCleanupStepId);
     const shouldDropSaves = cleanupIndex !== -1 && previousIndex < cleanupIndex + 1;
     if (shouldDropSaves) {
-      for (const saveId of state.createdSaveIds) {
-        await deleteSave(saveId);
-      }
+      await Promise.all(state.createdSaveIds.map((saveId) => deleteSave(saveId)));
     }
 
     set({

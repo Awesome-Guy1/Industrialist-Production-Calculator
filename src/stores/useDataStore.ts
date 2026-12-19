@@ -819,23 +819,25 @@ export const useDataStore = create<DataState>((set, get) => ({
   saveEdits: async () => {
     const { pendingEdits, dataOverlayVersion } = get();
 
-    for (const [id, editData] of Object.entries(pendingEdits.products)) {
-      if (editData._tombstone) continue;
-      const existing = getProduct(id, dataOverlayVersion);
-      const compiled = existing ? { ...existing, ...editData } : editData;
-      const validation = validateProduct(compiled);
-      if (!validation.valid) {
-        const errorMsg = validation.errors
-          .map((err) => `- ${err.field}: ${err.message}`)
-          .join('\n');
-        await useUIStore.getState().confirm({
-          title: 'Product Validation Failed',
-          message: `The product "${compiled.name || id}" has invalid properties:\n${errorMsg}`,
-          confirmLabel: 'Dismiss',
-          intent: 'error',
-        });
-        return;
-      }
+    const invalidProduct = Object.entries(pendingEdits.products)
+      .filter(([, editData]) => !editData._tombstone)
+      .map(([id, editData]) => {
+        const existing = getProduct(id, dataOverlayVersion);
+        const compiled = existing ? { ...existing, ...editData } : editData;
+        return { id, compiled, validation: validateProduct(compiled) };
+      })
+      .find((entry) => !entry.validation.valid);
+    if (invalidProduct) {
+      const errorMsg = invalidProduct.validation.errors
+        .map((err) => `- ${err.field}: ${err.message}`)
+        .join('\n');
+      await useUIStore.getState().confirm({
+        title: 'Product Validation Failed',
+        message: `The product "${invalidProduct.compiled.name || invalidProduct.id}" has invalid properties:\n${errorMsg}`,
+        confirmLabel: 'Dismiss',
+        intent: 'error',
+      });
+      return;
     }
 
     const validResearches = new Set(getAllResearches(dataOverlayVersion).map((r) => r.id));
@@ -855,48 +857,56 @@ export const useDataStore = create<DataState>((set, get) => ({
       }
     }
 
-    for (const [id, editData] of Object.entries(pendingEdits.machines)) {
-      if (editData._tombstone) continue;
-      const existing = getMachine(id, dataOverlayVersion);
-      const compiled = existing ? { ...existing, ...editData } : editData;
-      const validation = validateMachine(
-        compiled,
-        validResearches,
-        validMachineIds,
-        false,
-        dataOverlayVersion,
-      );
-      if (!validation.valid) {
-        const errorMsg = validation.errors
-          .map((err) => `- ${err.field}: ${err.message}`)
-          .join('\n');
-        await useUIStore.getState().confirm({
-          title: 'Machine Validation Failed',
-          message: `The machine "${compiled.name || id}" has invalid properties:\n${errorMsg}`,
-          confirmLabel: 'Dismiss',
-          intent: 'error',
-        });
-        return;
-      }
+    const invalidMachine = Object.entries(pendingEdits.machines)
+      .filter(([, editData]) => !editData._tombstone)
+      .map(([id, editData]) => {
+        const existing = getMachine(id, dataOverlayVersion);
+        const compiled = existing ? { ...existing, ...editData } : editData;
+        return {
+          id,
+          compiled,
+          validation: validateMachine(
+            compiled,
+            validResearches,
+            validMachineIds,
+            false,
+            dataOverlayVersion,
+          ),
+        };
+      })
+      .find((entry) => !entry.validation.valid);
+    if (invalidMachine) {
+      const errorMsg = invalidMachine.validation.errors
+        .map((err) => `- ${err.field}: ${err.message}`)
+        .join('\n');
+      await useUIStore.getState().confirm({
+        title: 'Machine Validation Failed',
+        message: `The machine "${invalidMachine.compiled.name || invalidMachine.id}" has invalid properties:\n${errorMsg}`,
+        confirmLabel: 'Dismiss',
+        intent: 'error',
+      });
+      return;
     }
 
-    for (const [id, editData] of Object.entries(pendingEdits.researches)) {
-      if (editData._tombstone) continue;
-      const existing = getResearch(id, dataOverlayVersion);
-      const compiled = existing ? { ...existing, ...editData } : editData;
-      const validation = validateResearch(compiled, validResearches);
-      if (!validation.valid) {
-        const errorMsg = validation.errors
-          .map((err) => `- ${err.field}: ${err.message}`)
-          .join('\n');
-        await useUIStore.getState().confirm({
-          title: 'Research Validation Failed',
-          message: `The research "${compiled.name || id}" has invalid properties:\n${errorMsg}`,
-          confirmLabel: 'Dismiss',
-          intent: 'error',
-        });
-        return;
-      }
+    const invalidResearch = Object.entries(pendingEdits.researches)
+      .filter(([, editData]) => !editData._tombstone)
+      .map(([id, editData]) => {
+        const existing = getResearch(id, dataOverlayVersion);
+        const compiled = existing ? { ...existing, ...editData } : editData;
+        return { id, compiled, validation: validateResearch(compiled, validResearches) };
+      })
+      .find((entry) => !entry.validation.valid);
+    if (invalidResearch) {
+      const errorMsg = invalidResearch.validation.errors
+        .map((err) => `- ${err.field}: ${err.message}`)
+        .join('\n');
+      await useUIStore.getState().confirm({
+        title: 'Research Validation Failed',
+        message: `The research "${invalidResearch.compiled.name || invalidResearch.id}" has invalid properties:\n${errorMsg}`,
+        confirmLabel: 'Dismiss',
+        intent: 'error',
+      });
+      return;
     }
 
     const validProductIds = new Set(getAllProducts(dataOverlayVersion).map((p) => p.id));
@@ -908,24 +918,29 @@ export const useDataStore = create<DataState>((set, get) => ({
       }
     }
 
-    for (const [id, editData] of Object.entries(pendingEdits.recipes)) {
-      if (getSpecialRecipe(id, dataOverlayVersion)) continue;
-      if (editData._tombstone) continue;
-      const existing = getRecipe(id, dataOverlayVersion);
-      const compiled = existing ? { ...existing, ...editData } : editData;
-      const validation = validateRecipe(compiled, validProductIds, validMachineIds);
-      if (!validation.valid) {
-        const errorMsg = validation.errors
-          .map((err) => `- ${err.field}: ${err.message}`)
-          .join('\n');
-        await useUIStore.getState().confirm({
-          title: 'Recipe Validation Failed',
-          message: `The recipe "${compiled.name || id}" has invalid properties:\n${errorMsg}`,
-          confirmLabel: 'Dismiss',
-          intent: 'error',
-        });
-        return;
-      }
+    const invalidRecipe = Object.entries(pendingEdits.recipes)
+      .filter(([id, editData]) => !getSpecialRecipe(id, dataOverlayVersion) && !editData._tombstone)
+      .map(([id, editData]) => {
+        const existing = getRecipe(id, dataOverlayVersion);
+        const compiled = existing ? { ...existing, ...editData } : editData;
+        return {
+          id,
+          compiled,
+          validation: validateRecipe(compiled, validProductIds, validMachineIds),
+        };
+      })
+      .find((entry) => !entry.validation.valid);
+    if (invalidRecipe) {
+      const errorMsg = invalidRecipe.validation.errors
+        .map((err) => `- ${err.field}: ${err.message}`)
+        .join('\n');
+      await useUIStore.getState().confirm({
+        title: 'Recipe Validation Failed',
+        message: `The recipe "${invalidRecipe.compiled.name || invalidRecipe.id}" has invalid properties:\n${errorMsg}`,
+        confirmLabel: 'Dismiss',
+        intent: 'error',
+      });
+      return;
     }
 
     const batch: { id: string; data: Record<string, unknown> }[] = [];
